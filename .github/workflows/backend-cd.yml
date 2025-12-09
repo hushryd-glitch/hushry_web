@@ -1,0 +1,245 @@
+name: Backend CD
+
+on:
+  push:
+    branches: [develop, staging, main]
+    paths:
+      - 'backend/**'
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy to'
+        required: true
+        default: 'development'
+        type: choice
+        options:
+          - development
+          - staging
+          - production
+
+env:
+  NODE_VERSION: '18'
+  WORKING_DIRECTORY: backend
+
+jobs:
+  # ==========================================
+  # Development Deployment (develop branch)
+  # ==========================================
+  deploy-development:
+    name: Deploy to Development
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/develop' || (github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'development')
+    environment:
+      name: development
+      url: https://dev-api.hushryd.com
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Deploy to Render
+        uses: johnbeynon/render-deploy-action@v0.0.8
+        with:
+          service-id: ${{ secrets.RENDER_SERVICE_ID_DEV }}
+          api-key: ${{ secrets.RENDER_API_KEY }}
+          wait-for-success: true
+
+      - name: Health check
+        run: |
+          echo "Waiting for deployment to be ready..."
+          sleep 30
+          response=$(curl -s -o /dev/null -w "%{http_code}" https://dev-api.hushryd.com/health)
+          if [ "$response" != "200" ]; then
+            echo "Health check failed with status: $response"
+            exit 1
+          fi
+          echo "Health check passed!"
+
+      - name: Notify success
+        if: success()
+        uses: 8398a7/action-slack@v3
+        with:
+          status: custom
+          custom_payload: |
+            {
+              "text": "✅ Backend deployed to Development",
+              "attachments": [{
+                "color": "good",
+                "fields": [
+                  { "title": "Environment", "value": "Development", "short": true },
+                  { "title": "Branch", "value": "${{ github.ref_name }}", "short": true },
+                  { "title": "Commit", "value": "${{ github.sha }}", "short": false }
+                ]
+              }]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+
+  # ==========================================
+  # Staging Deployment (staging branch)
+  # ==========================================
+  deploy-staging:
+    name: Deploy to Staging
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/staging' || (github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'staging')
+    environment:
+      name: staging
+      url: https://staging-api.hushryd.com
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Run database migrations
+        run: |
+          echo "Running database migrations for staging..."
+          # Add migration command here
+          # npm run migrate:staging
+
+      - name: Deploy to ECS Staging
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v1
+        with:
+          task-definition: ${{ env.WORKING_DIRECTORY }}/ecs-task-definition-staging.json
+          service: hushryd-backend-staging
+          cluster: hushryd-staging
+          wait-for-service-stability: true
+
+      - name: Health check
+        run: |
+          echo "Waiting for deployment to be ready..."
+          sleep 60
+          response=$(curl -s -o /dev/null -w "%{http_code}" https://staging-api.hushryd.com/health)
+          if [ "$response" != "200" ]; then
+            echo "Health check failed with status: $response"
+            exit 1
+          fi
+          echo "Health check passed!"
+
+  # ==========================================
+  # Production Deployment (main branch)
+  # ==========================================
+  deploy-production:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'production')
+    environment:
+      name: production
+      url: https://api.hushryd.com
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Run database migrations
+        run: |
+          echo "Running database migrations for production..."
+          # Add migration command here
+          # npm run migrate:production
+
+      - name: Get current task definition
+        id: current-task
+        run: |
+          aws ecs describe-services --cluster hushryd-production --services hushryd-backend-production \
+            --query 'services[0].taskDefinition' --output text > current-task.txt
+          echo "current_task=$(cat current-task.txt)" >> $GITHUB_OUTPUT
+
+      - name: Deploy to ECS Production (Blue-Green)
+        id: deploy
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v1
+        with:
+          task-definition: ${{ env.WORKING_DIRECTORY }}/ecs-task-definition-production.json
+          service: hushryd-backend-production
+          cluster: hushryd-production
+          wait-for-service-stability: true
+          codedeploy-appspec: ${{ env.WORKING_DIRECTORY }}/appspec.yml
+          codedeploy-application: hushryd-backend
+          codedeploy-deployment-group: hushryd-backend-production
+
+      - name: Health check
+        id: health-check
+        run: |
+          echo "Running health checks..."
+          sleep 60
+          
+          # Check multiple endpoints
+          endpoints=("/health" "/api/v1/status")
+          for endpoint in "${endpoints[@]}"; do
+            response=$(curl -s -o /dev/null -w "%{http_code}" "https://api.hushryd.com$endpoint")
+            if [ "$response" != "200" ]; then
+              echo "Health check failed for $endpoint with status: $response"
+              echo "health_check_failed=true" >> $GITHUB_OUTPUT
+              exit 1
+            fi
+          done
+          echo "All health checks passed!"
+
+      - name: Rollback on failure
+        if: failure() && steps.health-check.outputs.health_check_failed == 'true'
+        run: |
+          echo "Rolling back to previous version..."
+          aws ecs update-service \
+            --cluster hushryd-production \
+            --service hushryd-backend-production \
+            --task-definition ${{ steps.current-task.outputs.current_task }} \
+            --force-new-deployment
+          echo "Rollback initiated!"
+
+      - name: Notify success
+        if: success()
+        uses: 8398a7/action-slack@v3
+        with:
+          status: custom
+          custom_payload: |
+            {
+              "text": "🚀 Backend deployed to Production",
+              "attachments": [{
+                "color": "good",
+                "fields": [
+                  { "title": "Environment", "value": "Production", "short": true },
+                  { "title": "Version", "value": "${{ github.sha }}", "short": true }
+                ]
+              }]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+
+      - name: Notify failure
+        if: failure()
+        uses: 8398a7/action-slack@v3
+        with:
+          status: custom
+          custom_payload: |
+            {
+              "text": "❌ Production deployment FAILED - Rollback initiated",
+              "attachments": [{
+                "color": "danger",
+                "fields": [
+                  { "title": "Environment", "value": "Production", "short": true },
+                  { "title": "Commit", "value": "${{ github.sha }}", "short": true }
+                ]
+              }]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
